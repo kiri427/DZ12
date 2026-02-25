@@ -1,0 +1,110 @@
+import pyshark
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+import os
+import urllib.request
+from datetime import datetime
+import json
+
+# ========== 1. Загрузка дампа ==========
+PCAP_URL = "https://wiki.wireshark.org/uploads/__moin_import__/attachments/SampleCaptures/dns.cap"
+PCAP_FILE = "dns.cap"
+
+if not os.path.exists(PCAP_FILE):
+    print(f"Файл {PCAP_FILE} не найден. Скачиваем...")
+    urllib.request.urlretrieve(PCAP_URL, PCAP_FILE)
+    print("Готово.")
+
+# ========== 2. Извлечение артефактов с помощью pyshark ==========
+print("Анализируем дамп...")
+cap = pyshark.FileCapture(PCAP_FILE, use_json=True, include_raw=False)
+
+dns_queries = []      # список словарей с DNS-запросами
+connections = []      # список словарей с сетевыми соединениями (IP src/dst)
+first_timestamp = None
+
+for pkt in cap:
+    try:
+        # Для определения времени используем секунды с начала захвата
+        pkt_time = float(pkt.sniff_timestamp)
+        if first_timestamp is None:
+            first_timestamp = pkt_time
+        rel_time = pkt_time - first_timestamp
+
+        # IP-соединения (каждый пакет)
+        if hasattr(pkt, 'ip'):
+            src_ip = pkt.ip.src
+            dst_ip = pkt.ip.dst
+            protocol = pkt.transport_layer if hasattr(pkt, 'transport_layer') else 'OTHER'
+            connections.append({
+                'time': rel_time,
+                'src_ip': src_ip,
+                'dst_ip': dst_ip,
+                'protocol': protocol,
+                'length': int(pkt.length)
+            })
+
+        # DNS-запросы
+        if hasattr(pkt, 'dns') and hasattr(pkt.dns, 'qry_name'):
+            # Это DNS-запрос (флаг qr == 0)
+            if pkt.dns.flags_response == '0':
+                dns_queries.append({
+                    'time': rel_time,
+                    'domain': pkt.dns.qry_name,
+                    'src_ip': pkt.ip.src,
+                    'dst_ip': pkt.ip.dst,
+                    'id': int(pkt.dns.id)
+                })
+    except AttributeError:
+        # Пропускаем пакеты без нужных полей
+        continue
+
+cap.close()
+print(f"Обработано соединений: {len(connections)}, DNS-запросов: {len(dns_queries)}")
+
+# ========== 3. Сохранение результатов ==========
+os.makedirs('results', exist_ok=True)
+
+# Сохраняем DNS-запросы в CSV
+df_dns = pd.DataFrame(dns_queries)
+if not df_dns.empty:
+    df_dns.to_csv('results/dns_queries.csv', index=False)
+    print("DNS-запросы сохранены в results/dns_queries.csv")
+
+# Сохраняем соединения в JSON (можно также CSV)
+with open('results/connections.json', 'w') as f:
+    json.dump(connections, f, indent=2)
+print("Соединения сохранены в results/connections.json")
+
+# ========== 4. Визуализация ==========
+sns.set_style('whitegrid')
+
+# График количества DNS-запросов по времени (биннинг по 1 секунде)
+if not df_dns.empty:
+    # Округляем время до секунды
+    df_dns['time_sec'] = df_dns['time'].astype(int)
+    dns_per_sec = df_dns.groupby('time_sec').size().reset_index(name='count')
+
+    plt.figure(figsize=(10,5))
+    plt.bar(dns_per_sec['time_sec'], dns_per_sec['count'], width=0.8, color='steelblue')
+    plt.xlabel('Время от начала захвата (сек)')
+    plt.ylabel('Количество DNS-запросов')
+    plt.title('Динамика DNS-запросов')
+    plt.tight_layout()
+    plt.savefig('results/dns_timeline.png')
+    plt.show()
+    print("График сохранён в results/dns_timeline.png")
+
+# Топ запрашиваемых доменов
+if not df_dns.empty:
+    top_domains = df_dns['domain'].value_counts().head(10)
+    plt.figure(figsize=(10,5))
+    sns.barplot(x=top_domains.values, y=top_domains.index, palette='viridis')
+    plt.xlabel('Количество запросов')
+    plt.ylabel('Доменное имя')
+    plt.title('Топ-10 запрашиваемых доменов')
+    plt.tight_layout()
+    plt.savefig('results/top_domains.png')
+    plt.show()
+    print("Топ доменов сохранён в results/top_domains.png")
